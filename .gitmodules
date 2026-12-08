@@ -1,0 +1,3 @@
+[submodule "bof"]
+	path = bof
+	url = git@github.com:Orange-Cyberdefense/bof.git
