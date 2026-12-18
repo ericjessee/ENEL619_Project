@@ -1,6 +1,7 @@
 from bof.layers.knx import *
 from bof import BOFNetworkError, scapy_knx
 from sys import argv
+from threading import Thread
 # from dataclasses import dataclass
 
 class BofTestObj:
@@ -16,19 +17,20 @@ class BofTestObj:
     def disconnect(self):
         print("unimp!")
 
-def basic_description_request():
+def basic_description_request(bof_test_obj):
     try:
-        knxnet = KNXnet().connect("192.168.56.101", 3671)
+        bof_test_obj.connect()
         pkt = KNXPacket(type=SID.description_request,
-                        ip_address=knxnet.source_address,
-                        port=knxnet.source_port)
+                        ip_address=bof_test_obj.knxnet.source_address,
+                        port=bof_test_obj.knxnet.source_port)
+        print(pkt)
         pkt.show2()
-        response, _ = knxnet.sr(pkt)
+        response, _ = bof_test_obj.knxnet.sr(pkt)
         response.show2()
     except BOFNetworkError as bne:
         pass
     finally:
-        knxnet.disconnect()
+        bof_test_obj.knxnet.disconnect()
 
 def test_group_write(bof_test_obj, group_addr, value):
     if bof_test_obj.knxnet == None:
@@ -36,10 +38,14 @@ def test_group_write(bof_test_obj, group_addr, value):
         bof_test_obj.connect()
     channel = None
 
+    #gemini helped with the following...
     try:
         # 1. Send a description_request first so Linux binds the UDP socket to an
         #    ephemeral port, populating knxnet.source_port before CONNECT_REQUEST.
-        bof_test_obj.knxnet.sr(knx_messages.description_request(bof_test_obj.knxnet))
+        descreq = knx_messages.description_request(bof_test_obj.knxnet)
+        descreq.show2()
+        bof_test_obj.knxnet.sr(descreq)
+
 
         # 2. Build and send tunneling CONNECT_REQUEST (ports are now non-zero)
         conn_req = knx_messages.connect_request_tunneling(bof_test_obj.knxnet)
@@ -74,28 +80,76 @@ def test_group_write(bof_test_obj, group_addr, value):
             bof_test_obj.knxnet.send(disco_req)
         bof_test_obj.knxnet.disconnect()
 
-def basic_fuzz(bof_test_obj):
+done = False
+def snd_loop(bof_test_obj, initial, n_iterations):
+    global done
+    fields = ["object_type", "object_instance", "property_id", "number_of_elements", "start_index"]
+    # breakpoint()
+    for mutated, field_name, val in initial.fuzz(iterations=n_iterations, include=fields):
+        try:
+            print(f"fuzzed packet: {str(mutated)}, field_name: {field_name}, fuzzed val: {val}")
+            bof_test_obj.knxnet.send(mutated)
+            # response_cnt += 1
+            # rsp.show2()
+
+        #lalala nested try/except because i'm lazy
+        except BOFNetworkError as err:
+            print(f"send_thread: {err}")
+    done = True
+
+def recv_loop(bof_test_obj):
+    global done
+    num_received = 0
+    while not done:
+        try:
+            recv = bof_test_obj.knxnet.receive(timeout=0.01)
+            num_received += 1
+            recv.show2()
+        except BOFNetworkError as err:
+            print(f"recv_thread: {err}")
+    print(f"response_cnt: {num_received}")
+
+#based on listing 5 from [3]
+def basic_fuzz(bof_test_obj, n_iterations=10):
     if bof_test_obj.knxnet == None:
         #TODO probably try/catch clause
         bof_test_obj.connect()
-    base_pkt = knx_messages.description_request(bof_test_obj.knxnet)
-    print(base_pkt)
-    base_pkt.show2()
+
+    try:
+        # 1. Send a description_request first so Linux binds the UDP socket to an
+        #    ephemeral port, populating knxnet.source_port before CONNECT_REQUEST.
+        descreq = knx_messages.description_request(bof_test_obj.knxnet)
+        descreq.show2()
+        bof_test_obj.knxnet.sr(descreq)
 
 
-    for mutated_pkt in base_pkt.fuzz(iterations = 5, include=["destination_address"]):
-        print(base_pkt)
-        print(mutated_pkt[0])
+        #from https://github.com/secdev/scapy/blob/master/scapy/contrib/knx.py- 0 = DEVICE, 12 = PID_MANUFACTURER_ID
+        #why the heck do these methods not take the enumerated string? (or maybe they do and i am dumb)
+        propread = knx_messages.cemi_property_read(object_type = 0, property_id = 12)
+        # propread = knx_messages.cemi_property_read(object_type="DEVICE", property_id="PID_MANUFACTURER_ID")
+        initial = knx_messages.configuration_request(channel=1, cemi=propread)
+        # fields = list(propread.cemi_data.fields.keys())
 
-        mutated_pkt[0].show2()
+        snd_thread = Thread(target=snd_loop, args=(bof_test_obj, initial, n_iterations))
+        recv_thread = Thread(target=recv_loop, args=(bof_test_obj))
+
+        snd_thread.start()
+        recv_thread.start()
+
+        snd_thread.join()
+        recv_thread.join()
+
+    except BOFNetworkError as err:
+        print(err)
 
 
 if __name__ == "__main__":
-    if len(argv) == 5:
+    if len(argv) == 6:
         ACTION = argv[1]
         INTERFACE_IP_ADDR = argv[2]
         KNX_GROUP_ADDR = argv[3]
         VALUE = argv[4]
+        ITERATIONS = int(argv[5])
     else:
         print("usage: python3 bof_test.py [ACTION] [INTERFACE_IP_ADDR], [KNX_GROUP_ADDR], [VALUE]")
         exit()
@@ -105,6 +159,8 @@ if __name__ == "__main__":
     if ACTION == "basic_write":
         test_group_write(test_obj, group_addr=KNX_GROUP_ADDR, value=VALUE)
     elif ACTION == "basic_fuzz":
-        basic_fuzz(test_obj)
+        basic_fuzz(test_obj, ITERATIONS)
+    elif ACTION == "basic_description_request":
+        basic_description_request(test_obj)
     else:
         print("unrecognized action!")
