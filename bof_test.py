@@ -55,6 +55,16 @@ def prepare_group_write(bof_test_obj):
 
     return (knx_source_addr, channel)
 
+def prepare_mgmt_con(bof_test_obj):
+    mgmt_req = knx_messages.connect_request_management(bof_test_obj.knxnet)
+    mgmt_req.scapy_pkt.control_endpoint.ip_address = bof_test_obj.src_ip
+    mgmt_req.scapy_pkt.data_endpoint.ip_address = bof_test_obj.src_ip
+
+    mgmt_rsp, _ = bof_test_obj.knxnet.sr(mgmt_req)
+    mgmt_rsp.show2()
+
+    channel = mgmt_rsp.scapy_pkt.communication_channel_id
+    return channel
 
 def test_group_write(bof_test_obj, group_addr, value):
     if bof_test_obj.knxnet == None:
@@ -140,16 +150,12 @@ def basic_fuzz(bof_test_obj, n_iterations=10, timeout=0.5):
         descresp, _ = bof_test_obj.knxnet.sr(descreq)
         descresp.show2()
 
-        mgmt_req = knx_messages.connect_request_management(bof_test_obj.knxnet)
-        mgmt_req.scapy_pkt.control_endpoint.ip_address = bof_test_obj.src_ip
-        mgmt_req.scapy_pkt.data_endpoint.ip_address = bof_test_obj.src_ip
+        channel = prepare_mgmt_con(bof_test_obj)
 
-        mgmt_rsp, _ = bof_test_obj.knxnet.sr(mgmt_req)
-        mgmt_rsp.show2()
 
-        response_data_block = mgmt_rsp.scapy_pkt.connection_response_data_block
+        # response_data_block = mgmt_rsp.scapy_pkt.connection_response_data_block
         # knx_source_addr = response_data_block.connection_data.knx_individual_address
-        channel = mgmt_rsp.scapy_pkt.communication_channel_id
+
 
 
         #from https://github.com/secdev/scapy/blob/master/scapy/contrib/knx.py- 0 = DEVICE, 12 = PID_MANUFACTURER_ID
@@ -171,24 +177,48 @@ def basic_fuzz(bof_test_obj, n_iterations=10, timeout=0.5):
         sequence_counter = 0
         for mutated, field_name, val in initial.fuzz(iterations=n_iterations, include=fields):
             try:
-                mutated.scapy_pkt.sequence_counter = sequence_counter
-                print(f"fuzzed packet: {str(mutated)}, field_name: {field_name}, fuzzed val: {val}")
+                mutated.scapy_pkt.sequence_counter = sequence_counter % 256
+                mutated.scapy_pkt.communication_channel_id = channel
+                print(f"fuzzed packet {sequence_counter}: {str(mutated)}, field_name: {field_name}, fuzzed val: {val}")
                 bof_test_obj.knxnet.send(mutated)
                 recv, _ = bof_test_obj.knxnet.receive(timeout=timeout)
+                # breakpoint()
                 if recv.type == "CONFIGURATION_REQUEST":
                     config_ack = knx_messages.configuration_ack(channel=channel)
-                    config_ack.scapy_pkt.sequence_counter = sequence_counter
+                    recv.scapy_pkt.sequence_counter = sequence_counter % 256
                     bof_test_obj.knxnet.send(config_ack)
+                elif recv.type == "CONFIGURATION_ACK":
+                    # print("got ack?")
+                    pass
+                elif recv.type == "DISCONNECT_REQUEST":
+                    mutated.show2()
+                    recv.show2()
+                    bad_resps.append((mutated, recv, field_name, val))
+                    print("forced disconnect")
+                    break
+                    #ack the disconnect to free up the channel again
+                    # disco_req = knx_messages.disconnect_request(bof_test_obj.knxnet, channel)
+                    # disco_req.ip_address = bof_test_obj.src_ip
+                    # bof_test_obj.knxnet.send(disco_req)
+                    # print("forced disconnect. re-opening connection...")
+                    # channel = prepare_mgmt_con(bof_test_obj)
+                    # sequence_counter = 0
                 else:
-                    bad_resps.append((mutated, field_name, val))
+                    print("unexpected resp")
+                    bad_resps.append((mutated, recv, field_name, val))
+                    mutated.show2()
+                    recv.show2()
+
                 # if recv.scapy_pkt.status.value ==
                 # responses.append((recv, mutated))
                 # recv.show2()
 
             #lalala nested try/except because i'm lazy
             except BOFNetworkError as err:
-                print(f"fuzz loop: {err}")
-            sequence_counter += 1
+                print(f"mutate loop: {err}")
+            sequence_counter = (sequence_counter + 1)
+            n_iterations = n_iterations - sequence_counter
+        print(f"got {len(bad_resps)} bad resps:")
         print(bad_resps)
 
     except BOFNetworkError as err:
@@ -244,10 +274,17 @@ def fuzz_write_cmd(bof_test_obj, group_addr, value, n_iterations=10, timeout=0.1
         # breakpoint()
         fields = ["acpi", "data", "value"]
         # fields = fields + ["source_address", "destination_address"]
-        # fields = fields + ["additional_information", "frame_type", "reserved", \
-        #                    "extended_frame_format", "packet_type", "sequence_number"]
+        fields = fields + ["additional_information", "frame_type", "reserved", \
+                           "extended_frame_format", "packet_type", "sequence_number"]
         print(f"fields: {fields}")
-        # breakpoint()
+        #send one good command first
+        ack, _ = bof_test_obj.knxnet.sr(tun_req)
+        ack.show2()
+        # 5. Receive L_DATA.con confirmation from KNX Virtual and send TUNNELING_ACK
+        response, _ = bof_test_obj.knxnet.receive(timeout=timeout)
+        # response.show2()
+        bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response.sequence_counter))
+        breakpoint()
         for mutated, field_name, val in tun_req.fuzz(iterations=n_iterations, include=fields):
             try:
                 print(f"fuzzed packet: {str(mutated)}, field_name: {field_name}, fuzzed val: {val}")
