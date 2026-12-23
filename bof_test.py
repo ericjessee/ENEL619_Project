@@ -139,7 +139,7 @@ def threaded_fuzz(bof_test_obj, initial, fields, n_iterations=10):
     print(f"response_cnt: {len(responses)}")
     done=True
 
-#based on listing 5 from [3]
+#based on listing 5 from hal-03022310
 def basic_fuzz(bof_test_obj, n_iterations=10, timeout=0.5):
     if bof_test_obj.knxnet == None:
         #TODO probably try/catch clause
@@ -147,7 +147,6 @@ def basic_fuzz(bof_test_obj, n_iterations=10, timeout=0.5):
 
     channel = 0
     try:
-        # knx_source_addr, channel  = prepare_group_write(bof_test_obj)
         descreq = knx_messages.description_request(bof_test_obj.knxnet)
         descreq.show2()
         descresp, _ = bof_test_obj.knxnet.sr(descreq)
@@ -155,24 +154,13 @@ def basic_fuzz(bof_test_obj, n_iterations=10, timeout=0.5):
 
         knx_source_addr, channel = prepare_mgmt_con(bof_test_obj)
 
-
-        # response_data_block = mgmt_rsp.scapy_pkt.connection_response_data_block
-        # knx_source_addr = response_data_block.connection_data.knx_individual_address
-
-
-
         #from https://github.com/secdev/scapy/blob/master/scapy/contrib/knx.py- 0 = DEVICE, 12 = PID_MANUFACTURER_ID
-        #why the heck do these methods not take the enumerated string? (or maybe they do and i am dumb)
         propread = knx_messages.cemi_property_read(object_type = 0, property_id = 12)
-        # propread = knx_messages.cemi_property_read(object_type="DEVICE", property_id="PID_MANUFACTURER_ID")
         initial = knx_messages.configuration_request(channel=channel, cemi=propread)
-        # fields = list(propread.cemi_data.fields.keys())
-        # breakpoint()
         #send one version of the normal packet first
         print("|---sent one normal packet, received ack---|")
         ack, _ = bof_test_obj.knxnet.sr(initial)
         ack.show2()
-        # breakpoint()
 
         fields = ["object_type", "object_instance", "property_id", "number_of_elements", "start_index"]
         print(f"fields: {fields}")
@@ -185,13 +173,11 @@ def basic_fuzz(bof_test_obj, n_iterations=10, timeout=0.5):
                 print(f"fuzzed packet {sequence_counter}: {str(mutated)}, field_name: {field_name}, fuzzed val: {val}")
                 bof_test_obj.knxnet.send(mutated)
                 recv, _ = bof_test_obj.knxnet.receive(timeout=timeout)
-                # breakpoint()
                 if recv.type == "CONFIGURATION_REQUEST":
                     config_ack = knx_messages.configuration_ack(channel=channel)
                     recv.scapy_pkt.sequence_counter = sequence_counter % 256
                     bof_test_obj.knxnet.send(config_ack)
                 elif recv.type == "CONFIGURATION_ACK":
-                    # print("got ack?")
                     pass
                 elif recv.type == "DISCONNECT_REQUEST":
                     mutated.show2()
@@ -199,28 +185,15 @@ def basic_fuzz(bof_test_obj, n_iterations=10, timeout=0.5):
                     bad_resps.append((mutated, recv, field_name, val))
                     print("forced disconnect")
                     break
-                    #ack the disconnect to free up the channel again
-                    # disco_req = knx_messages.disconnect_request(bof_test_obj.knxnet, channel)
-                    # disco_req.ip_address = bof_test_obj.src_ip
-                    # bof_test_obj.knxnet.send(disco_req)
-                    # print("forced disconnect. re-opening connection...")
-                    # channel = prepare_mgmt_con(bof_test_obj)
-                    # sequence_counter = 0
                 else:
                     print("unexpected resp")
                     bad_resps.append((mutated, recv, field_name, val))
                     mutated.show2()
                     recv.show2()
 
-                # if recv.scapy_pkt.status.value ==
-                # responses.append((recv, mutated))
-                # recv.show2()
-
-            #lalala nested try/except because i'm lazy
             except BOFNetworkError as err:
                 print(f"mutate loop: {err}")
             sequence_counter = (sequence_counter + 1)
-            n_iterations = n_iterations - sequence_counter
         print(f"got {len(bad_resps)} bad resps:")
         print(bad_resps)
 
@@ -335,7 +308,7 @@ def fuzz_write_cmd(bof_test_obj, group_addr, value, n_iterations=10, timeout=0.1
             bof_test_obj.knxnet.send(disco_req)
         bof_test_obj.knxnet.disconnect()
 
-def cemi_device_desc(bof_test_obj, dest_addr, n_iterations=10, timeout=0.5):
+def fuzz_cemi_device_desc(bof_test_obj, dest_addr, n_iterations=10, timeout=0.5):
     if bof_test_obj.knxnet == None:
         #TODO probably try/catch clause
         bof_test_obj.connect()
@@ -404,7 +377,7 @@ if __name__ == "__main__":
         ITERATIONS = int(argv[5])
     else:
         print("usage: python3 bof_test.py [ACTION] [INTERFACE_IP_ADDR], [KNX_(group/device)_ADDR], [(value/prop id)], [N_ITERATIONS]")
-        print("actions: basic_write, basic_description_request, basic_fuzz, basic_fuzz_threaded, fuzzed_write", "cemi_device_desc", "cemi_prop_read")
+        print("actions: basic_write, basic_description_request, basic_fuzz, basic_fuzz_threaded, fuzzed_write", "fuzz_cemi_device_desc", "cemi_prop_read")
         exit()
 
     SRC_IP = "10.42.0.1" #for phys
@@ -421,8 +394,8 @@ if __name__ == "__main__":
         basic_description_request(test_obj)
     elif ACTION == "fuzzed_write":
         fuzz_write_cmd(test_obj, group_addr=KNX_GROUP_ADDR, value=VALUE, n_iterations=ITERATIONS)
-    elif ACTION == "cemi_device_desc":
-        cemi_device_desc(test_obj, dest_addr=KNX_GROUP_ADDR, n_iterations=ITERATIONS)
+    elif ACTION == "fuzz_cemi_device_desc":
+        fuzz_cemi_device_desc(test_obj, dest_addr=KNX_GROUP_ADDR, n_iterations=ITERATIONS)
     elif ACTION == "cemi_prop_read":
         cemi_prop_read(test_obj, dest_addr=KNX_GROUP_ADDR, property=VALUE, n_iterations=ITERATIONS)
     else:
