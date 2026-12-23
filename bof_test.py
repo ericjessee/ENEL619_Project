@@ -278,9 +278,9 @@ def fuzz_write_cmd(bof_test_obj, group_addr, value, n_iterations=10, timeout=0.1
         # breakpoint()
         # fields = "value"
         # fields = ["acpi", "data", "value"]
-        fields = ["acpi", "value", "reserved"]
+        fields = ["acpi", "value", "reserved", "data"]
         # fields = fields + ["source_address", "destination_address"]
-        fields = fields + ["additional_information", "frame_type"]
+        # fields = fields + ["additional_information", "frame_type"]
         # fields = fields + ["extended_frame_format", "packet_type"]
         # print(f"fields: {fields}")
         #send one good command first
@@ -335,7 +335,7 @@ def fuzz_write_cmd(bof_test_obj, group_addr, value, n_iterations=10, timeout=0.1
             bof_test_obj.knxnet.send(disco_req)
         bof_test_obj.knxnet.disconnect()
 
-def cemi_device_desc(bof_test_obj, dest_addr, n_iterations=10, timeout=0.1):
+def cemi_device_desc(bof_test_obj, dest_addr, n_iterations=10, timeout=0.5):
     if bof_test_obj.knxnet == None:
         #TODO probably try/catch clause
         bof_test_obj.connect()
@@ -350,15 +350,35 @@ def cemi_device_desc(bof_test_obj, dest_addr, n_iterations=10, timeout=0.1):
         tun_req = knx_messages.tunneling_request(channel=channel, sequence_counter=0, cemi=desc_read)
 
         ack, _ = bof_test_obj.knxnet.sr(tun_req)
-
+        # breakpoint()
         response, _ = bof_test_obj.knxnet.receive(timeout=timeout)
         response.show2()
+        # breakpoint()
         bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response.sequence_counter))
         response2, _ = bof_test_obj.knxnet.receive(timeout=timeout)
         response2.show2()
         bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response2.sequence_counter))
         # breakpoint()
         sequence_counter += 1
+        exclude_list = ["sequence_type", "additional_information", "packet_type", "communication_channel_id"]
+        include_list = ["reserved", "data"]
+
+        for mutated, field_name, val in tun_req.fuzz(iterations=n_iterations, include=include_list):
+            try:
+                print(f"fuzzed packet {sequence_counter}: {str(mutated)}, field_name: {field_name}, fuzzed val: {val}")
+                #ideally we only mutate the cemi fields so that the message still gets tunneled
+                mutated.scapy_pkt.sequence_counter = sequence_counter % 256
+                mutated.scapy_pkt.seqence_type = 0
+                ack, _ = bof_test_obj.knxnet.sr(mutated)
+                response, _ = bof_test_obj.knxnet.receive(timeout=timeout)
+                # response.show2()
+                bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response.sequence_counter))
+                response2, _ = bof_test_obj.knxnet.receive(timeout=timeout)
+                # response2.show2()
+                bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response2.sequence_counter))
+                sequence_counter += 1
+            except BOFNetworkError as err:
+                print(f"KNX error: {err}")
 
     except BOFNetworkError as err:
         print(f"KNX error: {err}")
@@ -371,6 +391,10 @@ def cemi_device_desc(bof_test_obj, dest_addr, n_iterations=10, timeout=0.1):
         bof_test_obj.knxnet.disconnect()
 
 
+def cemi_prop_read(bof_test_obj, dest_addr, n_iterations=10, timeout=0.1):
+    print("UNIMP")
+    exit()
+
 if __name__ == "__main__":
     if len(argv) == 6:
         ACTION = argv[1]
@@ -379,8 +403,8 @@ if __name__ == "__main__":
         VALUE = argv[4]
         ITERATIONS = int(argv[5])
     else:
-        print("usage: python3 bof_test.py [ACTION] [INTERFACE_IP_ADDR], [KNX_GROUP_ADDR], [VALUE], [N_ITERATIONS]")
-        print("actions: basic_write, basic_description_request, basic_fuzz, basic_fuzz_threaded, fuzzed_write")
+        print("usage: python3 bof_test.py [ACTION] [INTERFACE_IP_ADDR], [KNX_(group/device)_ADDR], [(value/prop id)], [N_ITERATIONS]")
+        print("actions: basic_write, basic_description_request, basic_fuzz, basic_fuzz_threaded, fuzzed_write", "cemi_device_desc", "cemi_prop_read")
         exit()
 
     SRC_IP = "10.42.0.1" #for phys
@@ -399,5 +423,7 @@ if __name__ == "__main__":
         fuzz_write_cmd(test_obj, group_addr=KNX_GROUP_ADDR, value=VALUE, n_iterations=ITERATIONS)
     elif ACTION == "cemi_device_desc":
         cemi_device_desc(test_obj, dest_addr=KNX_GROUP_ADDR, n_iterations=ITERATIONS)
+    elif ACTION == "cemi_prop_read":
+        cemi_prop_read(test_obj, dest_addr=KNX_GROUP_ADDR, property=VALUE, n_iterations=ITERATIONS)
     else:
         print("unrecognized action!")
