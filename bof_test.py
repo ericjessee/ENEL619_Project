@@ -55,6 +55,7 @@ def prepare_group_write(bof_test_obj):
 
     return (knx_source_addr, channel)
 
+
 def prepare_mgmt_con(bof_test_obj):
     mgmt_req = knx_messages.connect_request_management(bof_test_obj.knxnet)
     mgmt_req.scapy_pkt.control_endpoint.ip_address = bof_test_obj.src_ip
@@ -63,8 +64,10 @@ def prepare_mgmt_con(bof_test_obj):
     mgmt_rsp, _ = bof_test_obj.knxnet.sr(mgmt_req)
     mgmt_rsp.show2()
 
+    response_data_block = mgmt_rsp.scapy_pkt.connection_response_data_block
+    knx_source_addr = response_data_block.connection_data.knx_individual_address
     channel = mgmt_rsp.scapy_pkt.communication_channel_id
-    return channel
+    return (knx_source_addr, channel)
 
 def test_group_write(bof_test_obj, group_addr, value):
     if bof_test_obj.knxnet == None:
@@ -150,7 +153,7 @@ def basic_fuzz(bof_test_obj, n_iterations=10, timeout=0.5):
         descresp, _ = bof_test_obj.knxnet.sr(descreq)
         descresp.show2()
 
-        channel = prepare_mgmt_con(bof_test_obj)
+        knx_source_addr, channel = prepare_mgmt_con(bof_test_obj)
 
 
         # response_data_block = mgmt_rsp.scapy_pkt.connection_response_data_block
@@ -264,6 +267,7 @@ def fuzz_write_cmd(bof_test_obj, group_addr, value, n_iterations=10, timeout=0.1
         #TODO probably try/catch clause
         bof_test_obj.connect()
     channel = None
+    resp_cnt = 0
 
     try:
         knx_source_addr, channel = prepare_group_write(bof_test_obj)
@@ -272,30 +276,89 @@ def fuzz_write_cmd(bof_test_obj, group_addr, value, n_iterations=10, timeout=0.1
         cemi = knx_messages.cemi_group_write(group_addr, value, knx_source_addr)
         tun_req = knx_messages.tunneling_request(channel, 0, cemi)
         # breakpoint()
-        fields = ["acpi", "data", "value"]
+        # fields = "value"
+        # fields = ["acpi", "data", "value"]
+        fields = ["acpi", "value", "reserved"]
         # fields = fields + ["source_address", "destination_address"]
-        fields = fields + ["additional_information", "frame_type", "reserved", \
-                           "extended_frame_format", "packet_type", "sequence_number"]
-        print(f"fields: {fields}")
+        fields = fields + ["additional_information", "frame_type"]
+        # fields = fields + ["extended_frame_format", "packet_type"]
+        # print(f"fields: {fields}")
         #send one good command first
+        tun_req.show2()
+        # breakpoint()
         ack, _ = bof_test_obj.knxnet.sr(tun_req)
         ack.show2()
         # 5. Receive L_DATA.con confirmation from KNX Virtual and send TUNNELING_ACK
         response, _ = bof_test_obj.knxnet.receive(timeout=timeout)
         # response.show2()
         bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response.sequence_counter))
-        breakpoint()
+        # breakpoint()
+        resp_cnt = 0
+        sequence_counter = 1
+        bad_resps = []
         for mutated, field_name, val in tun_req.fuzz(iterations=n_iterations, include=fields):
+        # for i in range(n_iterations):
+        #     field_name = ""
+        #     val = ""
+        #     mutated = tun_req
             try:
-                print(f"fuzzed packet: {str(mutated)}, field_name: {field_name}, fuzzed val: {val}")
-                ack, _ = bof_test_obj.knxnet.sr(tun_req)
-                ack.show2()
+                mutated.scapy_pkt.sequence_counter = sequence_counter % 256
+                # mutated.show2()
+                print(f"fuzzed packet {sequence_counter}: {str(mutated)}, field_name: {field_name}, fuzzed val: {val}")
+                ack, _ = bof_test_obj.knxnet.sr(mutated)
+                # ack.show2()
                 # 5. Receive L_DATA.con confirmation from KNX Virtual and send TUNNELING_ACK
                 response, _ = bof_test_obj.knxnet.receive(timeout=timeout)
                 # response.show2()
+                # breakpoint()
+                #message code 46 = LData.req
+                if response.type != "TUNNELING_REQUEST" or response.message_code != 46:
+                    print("got bad resp")
+                    response.show2()
+                    bad_resps.append((mutated, response, field_name, val))
                 bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response.sequence_counter))
+                # resp_cnt += 1
+                sequence_counter += 1
             except BOFNetworkError as err:
+                bad_resps.append((mutated, None, field_name, val))
                 print(f"fuzz loop KNX error: {err}")
+
+    except BOFNetworkError as err:
+        print(f"KNX error: {err}")
+    finally:
+        # 6. Close the tunneling channel so KNX Virtual frees the slot
+        print(f"got {len(bad_resps)} bad resps")
+        print(bad_resps)
+        if channel is not None:
+            disco_req = knx_messages.disconnect_request(bof_test_obj.knxnet, channel)
+            disco_req.ip_address = bof_test_obj.src_ip
+            bof_test_obj.knxnet.send(disco_req)
+        bof_test_obj.knxnet.disconnect()
+
+def cemi_device_desc(bof_test_obj, dest_addr, n_iterations=10, timeout=0.1):
+    if bof_test_obj.knxnet == None:
+        #TODO probably try/catch clause
+        bof_test_obj.connect()
+
+    channel = 0
+    try:
+        sequence_counter = 0
+        knx_source_addr, channel = prepare_group_write(bof_test_obj)
+
+        desc_read = knx_messages.cemi_dev_descr_read(knx_indiv_addr=dest_addr, seq_num=0, knx_source=knx_source_addr)
+        desc_read.cemi_data.sequence_type = 0
+        tun_req = knx_messages.tunneling_request(channel=channel, sequence_counter=0, cemi=desc_read)
+
+        ack, _ = bof_test_obj.knxnet.sr(tun_req)
+
+        response, _ = bof_test_obj.knxnet.receive(timeout=timeout)
+        response.show2()
+        bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response.sequence_counter))
+        response2, _ = bof_test_obj.knxnet.receive(timeout=timeout)
+        response2.show2()
+        bof_test_obj.knxnet.send(knx_messages.tunneling_ack(channel, response2.sequence_counter))
+        # breakpoint()
+        sequence_counter += 1
 
     except BOFNetworkError as err:
         print(f"KNX error: {err}")
@@ -334,5 +397,7 @@ if __name__ == "__main__":
         basic_description_request(test_obj)
     elif ACTION == "fuzzed_write":
         fuzz_write_cmd(test_obj, group_addr=KNX_GROUP_ADDR, value=VALUE, n_iterations=ITERATIONS)
+    elif ACTION == "cemi_device_desc":
+        cemi_device_desc(test_obj, dest_addr=KNX_GROUP_ADDR, n_iterations=ITERATIONS)
     else:
         print("unrecognized action!")
